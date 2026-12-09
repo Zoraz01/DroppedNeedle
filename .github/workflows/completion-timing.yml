@@ -1,0 +1,68 @@
+name: Matched Linux completion timing
+on:
+  push:
+    branches: [chore/completion-timing-validation]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      BASE: 0f4afa23dd281191064cbae18df62dec0af83d5d
+      FEATURE: 3b393a6ff4c43a8595d875d01f9a1063dee7a58e
+      PARENT: f4e02218f076f2f714f8b467d500198a0d1631de
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+          shared-key: completion-measurements
+      - name: Build baseline and candidate against identical fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp .github/completion-contention.rs "$RUNNER_TEMP/contention.rs"
+          git switch --detach "$BASE"
+          git diff "$PARENT" "$FEATURE" -- server/tests/ | git apply
+          cat "$RUNNER_TEMP/contention.rs" >> server/tests/acquire/acquire_scheduling.rs
+          mkdir -p "$RUNNER_TEMP/results"
+          cd server
+          build_test() {
+            cargo test --locked --test acquire --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
+            binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "acquire" and .executable != null) | .executable' "$RUNNER_TEMP/build.json" | tail -1)
+            cp "$binary" "$RUNNER_TEMP/$1-acquire"
+          }
+          build_test baseline
+          git -C .. diff "$PARENT" "$FEATURE" -- server/acquire/ server/openapi/ | git -C .. apply
+          build_test candidate
+      - name: Exercise coalescing and compare verified recordings
+        working-directory: server
+        run: |
+          set -euo pipefail
+          results="$RUNNER_TEMP/results/timing.txt"
+          "$RUNNER_TEMP/candidate-acquire" --exact acquire_landing::completion::early_file_events_coalesce_and_import_the_confirmed_recording_once --nocapture | tee "$results"
+          for repeat in 1 2 3; do
+            for variant in baseline candidate; do
+              method=periodic
+              if [[ "$variant" == candidate ]]; then method=notified; fi
+              "$RUNNER_TEMP/$variant-acquire" --exact "acquire_landing::completion::compare_${method}_completion" --ignored --nocapture | tee -a "$results"
+              "$RUNNER_TEMP/$variant-acquire" --exact "acquire_scheduling::blocked_search_${method}_completion" --ignored --nocapture | tee -a "$results"
+            done
+          done
+          "$RUNNER_TEMP/candidate-acquire" --exact acquire_landing::completion::compare_periodic_completion --ignored --nocapture | tee -a "$results"
+          test "$(grep -c 'completion-timing delivery=' "$results")" = 8
+          test "$(grep -c 'completion-contention notification=' "$results")" = 6
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matched-completion-timing
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: ignore
