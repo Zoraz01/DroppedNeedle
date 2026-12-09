@@ -1,7 +1,7 @@
 //! The enqueue pass: queued tasks below the concurrency cap search and
 //! enqueue through the source order, journaling each attempt.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -70,11 +70,12 @@ impl DownloadWorker {
         if pass.library.is_some() {
             return 0;
         }
+        let mut wakes = self.journal.wake.subscribe();
+        let mut revision = *wakes.borrow_and_update();
         let mut budget = self.available_slots(pass).await;
         if budget == 0 {
             return 0;
         }
-        let revision = *self.journal.wake.borrow();
         let Some(queued) = self
             .read_step("downloads.queued", |store| store.queued_for_worker())
             .await
@@ -82,53 +83,86 @@ impl DownloadWorker {
             return 0;
         };
         self.prune_queue_memory(&queued);
+        let mut ordinary = VecDeque::from(queued);
+        let mut promoted = Vec::new().into_iter();
+        let mut seen = skip.clone();
+        let mut pending = FuturesUnordered::new();
+        let mut album_running = false;
+        let mut enqueued = 0;
         let first_poll = tokio::time::Instant::now() + WORKER_INTERVAL;
         let mut polls = tokio::time::interval_at(first_poll, WORKER_INTERVAL);
         polls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut enqueued = 0;
-        // An in-flight lookup reserves one available transfer slot until it
-        // fails or journals a handle. Albums keep their existing serial order.
-        for group in queued
-            .chunk_by(|left, right| left.download_type == "track" && right.download_type == "track")
-        {
-            if budget == 0 || *self.journal.wake.borrow() != revision {
+
+        loop {
+            let current = *wakes.borrow_and_update();
+            if current != revision {
+                revision = current;
+                // Running lookups may already have submitted a client job. Let them finish.
+                let Some(direct) = self
+                    .read_step("downloads.promoted", |store| store.queued_listener_tracks())
+                    .await
+                else {
+                    // Drain the reservations we already own. The next pass retries the queue read.
+                    ordinary.clear();
+                    promoted = Vec::new().into_iter();
+                    continue;
+                };
+                promoted = direct.into_iter();
+                budget = self.available_slots(pass).await;
+                if *wakes.borrow() != revision {
+                    continue;
+                }
+            }
+            // Each lookup reserves a transfer slot. A promotion can use one extra lookup
+            // beyond the ordinary search limit, but only inside the same transfer budget.
+            while pending.len() < budget && pending.len() <= MAX_TRACK_LOOKUPS {
+                let task = if let Some(task) = promoted.next() {
+                    task
+                } else {
+                    if pending.len() >= MAX_TRACK_LOOKUPS
+                        || album_running
+                        || (!pending.is_empty()
+                            && ordinary.front().is_some_and(|t| t.download_type != "track"))
+                    {
+                        break;
+                    }
+                    let Some(task) = ordinary.pop_front() else {
+                        break;
+                    };
+                    task
+                };
+                if !seen.insert(task.id.clone()) {
+                    continue;
+                }
+                let album = task.download_type != "track";
+                album_running |= album;
+                pending.push(async move { (self.enqueue_one(pass, &task).await, album) });
+            }
+            if pending.is_empty() {
                 break;
             }
-            let mut tasks = group.iter().filter(|task| !skip.contains(&task.id));
-            let mut pending = FuturesUnordered::new();
-            loop {
-                let free = budget.min(MAX_TRACK_LOOKUPS).saturating_sub(pending.len());
-                if *self.journal.wake.borrow() == revision {
-                    pending.extend(
-                        tasks
-                            .by_ref()
-                            .take(free)
-                            .map(|task| self.enqueue_one(pass, task)),
-                    );
-                }
-                if pending.is_empty() {
-                    break;
-                }
-                tokio::select! {
-                    Some(started) = pending.next() => {
-                        if started {
-                            budget = budget.saturating_sub(1);
-                            enqueued += 1;
-                        }
+            tokio::select! {
+                _ = wakes.wait_for(|value| *value != revision) => {}
+                Some((started, album)) = pending.next() => {
+                    if album {
+                        album_running = false;
                     }
-                    _ = polls.tick() => {
-                        let current = Pass { now: self.now_unix_f64(), ..pass.clone() };
-                        self.poll_pass(&current).await;
-                        // A completed transfer frees a reservation even if another lookup is still pending.
-                        budget = self.available_slots(pass).await;
+                    if started {
+                        budget = budget.saturating_sub(1);
+                        enqueued += 1;
                     }
+                }
+                _ = polls.tick() => {
+                    let current = Pass { now: self.now_unix_f64(), ..pass.clone() };
+                    self.poll_pass(&current).await;
+                    budget = self.available_slots(pass).await;
                 }
             }
         }
         enqueued
     }
 
-    /// A failed read grants no new slots. An in-flight lookup reserves one of these slots.
+    /// A failed read grants no new slots. Each pending lookup reserves one of these slots.
     async fn available_slots(&self, pass: &Pass) -> usize {
         self.read_step("downloads.live", |store| {
             store.list_active(&[TaskStatus::Downloading, TaskStatus::Processing])
