@@ -13,7 +13,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       BASE: 0f4afa23dd281191064cbae18df62dec0af83d5d
-      FEATURE: 3b393a6ff4c43a8595d875d01f9a1063dee7a58e
+      FEATURE: 3c68228aa256dea1cc01cd002ae046b493f56826
       PARENT: f4e02218f076f2f714f8b467d500198a0d1631de
     steps:
       - uses: actions/checkout@v4
@@ -30,9 +30,11 @@ jobs:
         run: |
           set -euo pipefail
           cp .github/completion-contention.rs "$RUNNER_TEMP/contention.rs"
+          cp .github/completion-slskd.rs "$RUNNER_TEMP/slskd.rs"
           git switch --detach "$BASE"
           git diff "$PARENT" "$FEATURE" -- server/tests/ | git apply
           cat "$RUNNER_TEMP/contention.rs" >> server/tests/acquire/acquire_scheduling.rs
+          cat "$RUNNER_TEMP/slskd.rs" >> server/tests/acquire/acquire_landing/completion.rs
           mkdir -p "$RUNNER_TEMP/results"
           cd server
           build_test() {
@@ -49,6 +51,7 @@ jobs:
           set -euo pipefail
           results="$RUNNER_TEMP/results/timing.txt"
           "$RUNNER_TEMP/candidate-acquire" --exact acquire_landing::completion::early_file_events_coalesce_and_import_the_confirmed_recording_once --nocapture | tee "$results"
+          "$RUNNER_TEMP/candidate-acquire" --exact acquire_landing::completion::slskd_file_event_waits_for_the_requested_recording --ignored --nocapture | tee -a "$results"
           for repeat in 1 2 3; do
             for variant in baseline candidate; do
               method=periodic
@@ -60,6 +63,7 @@ jobs:
           "$RUNNER_TEMP/candidate-acquire" --exact acquire_landing::completion::compare_periodic_completion --ignored --nocapture | tee -a "$results"
           test "$(grep -c 'completion-timing delivery=' "$results")" = 8
           test "$(grep -c 'completion-contention notification=' "$results")" = 6
+          test "$(grep -c 'completion-slskd finish_to_verified_ms=' "$results")" = 1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
