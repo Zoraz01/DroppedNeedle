@@ -1,0 +1,63 @@
+name: ARM64 completion candidate
+on:
+  push:
+    branches: [chore/completion-scheduling-candidate]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the complete upstream image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          tags: droppedneedle-scheduling:${{ github.sha }}
+          load: true
+          provenance: false
+          build-args: |
+            VCS_REF=${{ github.sha }}
+            COMMIT_TAG=completion-${{ github.sha }}
+          cache-from: |
+            type=registry,ref=ghcr.io/droppedneedle/droppedneedle:buildcache-arm64
+            type=gha,scope=arm64-scheduling
+          cache-to: type=gha,scope=arm64-scheduling,mode=max
+      - name: Verify contract, target, fresh boot and clean shutdown
+        env:
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag="droppedneedle-scheduling:$REVISION"
+          [[ "$(git rev-parse HEAD)" = "$REVISION" ]]
+          [[ "$(docker image inspect "$tag" -f '{{.Os}}/{{.Architecture}}')" = linux/arm64 ]]
+          [[ "$(docker image inspect "$tag" -f '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$REVISION" ]]
+          docker run --rm --network none --entrypoint droppedneedle "$tag" --print-openapi > /tmp/image-openapi.json
+          diff -u server/openapi/openapi.json /tmp/image-openapi.json
+          jq -e '.components.schemas.TrackPriority.enum | index("direct") != null and index("bulk") != null' /tmp/image-openapi.json
+          jq -e '.paths["/api/v3/downloads/client-complete"].post.responses["202"] != null' /tmp/image-openapi.json
+          container=$(docker run -d --network none --health-interval=2s --health-start-period=2s "$tag")
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          for attempt in {1..60}; do
+            state=$(docker inspect "$container" -f '{{.State.Health.Status}}')
+            if [[ "$state" = healthy ]]; then break; fi
+            sleep 2
+          done
+          [[ "$state" = healthy ]]
+          docker stop -t 15 "$container" >/dev/null
+          [[ "$(docker inspect "$container" -f '{{.State.ExitCode}}')" = 0 ]]
+          mkdir -p artifact
+          docker save "$tag" | gzip -1 > artifact/droppedneedle-linux-arm64.tar.gz
+          cd artifact
+          sha256sum droppedneedle-linux-arm64.tar.gz | tee SHA256SUMS
+          printf 'source=%s\nplatform=linux/arm64\nimage_id=%s\n' "$REVISION" "$(docker image inspect "$tag" -f '{{.Id}}')" | tee image.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: completion-linux-arm64-${{ github.sha }}
+          path: artifact/
+          compression-level: 0
+          retention-days: 30
+
