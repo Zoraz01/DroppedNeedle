@@ -535,5 +535,6 @@ async fn compare_verified_song_throughput() {
 /// A fresh listener can use transfer capacity while all three ordinary searches wait.
 #[tokio::test]
 async fn promotion_with_three_occupied_lookups() {
-    super::acquire_requests::listener_queue_with_blocked_lookups(3).await;
+    super::acquire_requests::listener_queue_with_blocked_lookups(3, 5).await;
+    super::acquire_requests::listener_queue_with_blocked_lookups(3, 3).await;
 }

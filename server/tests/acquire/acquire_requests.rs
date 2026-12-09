@@ -3402,15 +3402,16 @@ async fn request_item_scopes_error_and_progress_by_status() {
 /// and mock source on both versions of the worker.
 #[tokio::test]
 async fn a_listener_joins_the_existing_song_and_takes_the_next_slot() {
-    listener_queue_with_blocked_lookups(0).await;
+    listener_queue_with_blocked_lookups(0, 5).await;
 }
 
 #[tokio::test]
 async fn a_listener_can_use_spare_capacity_during_a_bulk_lookup() {
-    listener_queue_with_blocked_lookups(1).await;
+    listener_queue_with_blocked_lookups(1, 5).await;
+    listener_queue_with_blocked_lookups(1, 1).await;
 }
 
-pub(super) async fn listener_queue_with_blocked_lookups(blocked: u32) {
+pub(super) async fn listener_queue_with_blocked_lookups(blocked: u32, cap: u32) {
     use crate::common::Probe;
     use crate::common::acquire::RecordingGate;
     use crate::common::acquire::{FixedAlbums, save_policy, save_slskd, worker_over};
@@ -3494,7 +3495,7 @@ pub(super) async fn listener_queue_with_blocked_lookups(blocked: u32) {
     .unwrap();
     save_slskd(&settings, &mock.base_url());
     save_policy(&settings, |policy| {
-        policy.max_concurrent_downloads = 5;
+        policy.max_concurrent_downloads = i64::from(cap);
         policy.search_review = "off".into();
     });
     let (worker, _) = worker_over(
@@ -3575,6 +3576,29 @@ pub(super) async fn listener_queue_with_blocked_lookups(blocked: u32) {
         .unwrap();
     assert!(ledger.has_requester(ADA.0) && ledger.has_requester(BOB.0));
     if let Some(pass) = busy_pass {
+        if blocked == cap {
+            // Each old lookup owns a future transfer slot, even before the client returns a handle.
+            gate.release.close();
+            pass.await.unwrap();
+            let live = journal
+                .read_tasks_in(&[TaskStatus::Downloading])
+                .await
+                .unwrap();
+            assert_eq!(live.len(), cap as usize);
+            assert!(journal.read_attempts(shared).await.unwrap().is_empty());
+            dispatch.settle(&live[0].id, TaskStatus::Completed).await;
+            worker.run_once(2).await;
+            assert_eq!(journal.read_attempts(shared).await.unwrap().len(), 1);
+            assert_eq!(
+                journal
+                    .read_tasks_in(&[TaskStatus::Downloading])
+                    .await
+                    .unwrap()
+                    .len(),
+                cap as usize
+            );
+            return;
+        }
         let attempt = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(attempt) = journal.read_attempts(shared).await.unwrap().pop() {
