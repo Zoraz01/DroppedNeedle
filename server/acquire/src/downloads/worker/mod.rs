@@ -192,6 +192,9 @@ pub struct DownloadWorker {
     settings: Arc<WorkerSettings>,
     ownership: JournalOwnership,
     poll_cache: Mutex<HashMap<String, PollMemory>>,
+    /// A scheduled poll and a client notification must not decide the same attempt twice.
+    poll_gate: tokio::sync::Mutex<()>,
+    client_finished: tokio::sync::Notify,
     /// Clients that stopped answering, polled again only once their
     /// backoff lapses.
     poll_backoff: Mutex<HashMap<PollLane, PollBackoff>>,
@@ -304,6 +307,8 @@ impl DownloadWorker {
             settings,
             ownership,
             poll_cache: Mutex::new(HashMap::new()),
+            poll_gate: tokio::sync::Mutex::new(()),
+            client_finished: tokio::sync::Notify::new(),
             poll_backoff: Mutex::new(HashMap::new()),
             enqueue_not_before: Mutex::new(HashMap::new()),
             unsearchable_warned: Mutex::new(HashSet::new()),
@@ -429,6 +434,11 @@ impl DownloadWorker {
     /// Run the next pass now instead of at the next interval.
     pub fn wake(&self) {
         self.journal.wake.send_modify(|_| {});
+    }
+
+    /// Ask for an early status check. The client still has to confirm completion.
+    pub fn notify_client_finished(&self) {
+        self.client_finished.notify_one();
     }
 
     /// The landing finished downloads are imported through.
