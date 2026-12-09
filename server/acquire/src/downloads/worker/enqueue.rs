@@ -74,10 +74,9 @@ impl DownloadWorker {
         if budget == 0 {
             return 0;
         }
+        let revision = *self.journal.wake.borrow();
         let Some(queued) = self
-            .read_step("downloads.queued", |store| {
-                store.list_active(&[TaskStatus::Queued])
-            })
+            .read_step("downloads.queued", |store| store.queued_for_worker())
             .await
         else {
             return 0;
@@ -92,19 +91,21 @@ impl DownloadWorker {
         for group in queued
             .chunk_by(|left, right| left.download_type == "track" && right.download_type == "track")
         {
-            if budget == 0 {
+            if budget == 0 || *self.journal.wake.borrow() != revision {
                 break;
             }
             let mut tasks = group.iter().filter(|task| !skip.contains(&task.id));
             let mut pending = FuturesUnordered::new();
             loop {
                 let free = budget.min(MAX_TRACK_LOOKUPS).saturating_sub(pending.len());
-                pending.extend(
-                    tasks
-                        .by_ref()
-                        .take(free)
-                        .map(|task| self.enqueue_one(pass, task)),
-                );
+                if *self.journal.wake.borrow() == revision {
+                    pending.extend(
+                        tasks
+                            .by_ref()
+                            .take(free)
+                            .map(|task| self.enqueue_one(pass, task)),
+                    );
+                }
                 if pending.is_empty() {
                     break;
                 }
