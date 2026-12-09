@@ -1,0 +1,81 @@
+--- a/server/tests/acquire/acquire_requests.rs
++++ b/server/tests/acquire/acquire_requests.rs
+@@ -3412,6 +3412,17 @@
+ }
+ 
+ pub(super) async fn listener_queue_with_blocked_lookups(blocked: u32, cap: u32) {
++    listener_queue(blocked, cap, false).await;
++}
++
++/// This fixture releases the three ordinary searches 2.4 seconds after the tap.
++#[tokio::test]
++#[ignore = "same-host comparison with deliberately held provider replies"]
++async fn measure_listener_claim_with_three_busy_searches() {
++    listener_queue(3, 5, true).await;
++}
++
++async fn listener_queue(blocked: u32, cap: u32, timed: bool) {
+     use crate::common::Probe;
+     use crate::common::acquire::RecordingGate;
+     use crate::common::acquire::{FixedAlbums, save_policy, save_slskd, worker_over};
+@@ -3531,7 +3542,16 @@
+     let (status, bulk) = call(&state, Method::POST, path, Some(TRUSTED), Some(ask.clone())).await;
+     assert_eq!(status, StatusCode::ACCEPTED, "{bulk}");
+     let shared = bulk["task_id"].as_str().unwrap();
+-    let busy_pass = if blocked > 0 {
++    let supervisor = timed.then(|| droppedneedle_kernel::jobs::Supervisor::new(
++        db.clock().clone(), Default::default(),
++    ));
++    let busy_pass = if let Some(supervisor) = &supervisor {
++        droppedneedle_acquire::downloads::worker::spawn_download_worker(worker.clone(), supervisor).unwrap();
++        tokio::time::timeout(Duration::from_secs(8), gate.entered.acquire_many(blocked))
++            .await.expect("three ordinary lookups are pending").unwrap().forget();
++        assert!(journal.read_tasks_in(&[TaskStatus::Downloading, TaskStatus::Processing]).await.unwrap().is_empty());
++        None
++    } else if blocked > 0 {
+         let worker = worker.clone();
+         let pass = tokio::spawn(async move { worker.run_once(1).await });
+         tokio::time::timeout(Duration::from_secs(8), gate.entered.acquire_many(blocked))
+@@ -3575,6 +3595,42 @@
+         .unwrap()
+         .unwrap();
+     assert!(ledger.has_requester(ADA.0) && ledger.has_requester(BOB.0));
++    if let Some(supervisor) = supervisor {
++        let release_at = tokio::time::Instant::from_std(tap) + Duration::from_millis(2400);
++        let release = tokio::spawn(async move {
++            tokio::time::sleep_until(release_at).await;
++            gate.release.close();
++        });
++        let attempt = tokio::time::timeout(Duration::from_secs(12), async {
++            loop {
++                if let Some(attempt) = journal.read_attempts(shared).await.unwrap().pop() {
++                    break attempt;
++                }
++                tokio::task::yield_now().await;
++            }
++        }).await.expect("the supervisor schedules the promoted recording");
++        let claims: Vec<(f64, i64)> = db.db().rows(
++            "SELECT created_at, count(*) FROM download_idempotency_keys WHERE task_id=?1 AND operation='enqueue' GROUP BY created_at",
++            [shared],
++        );
++        assert_eq!(claims.len(), 1);
++        assert_eq!(claims[0].1, 1);
++        release.await.unwrap();
++        tokio::time::timeout(Duration::from_secs(10), async {
++            while journal.read_tasks_in(&[TaskStatus::Downloading]).await.unwrap().len() != cap as usize {
++                tokio::task::yield_now().await;
++            }
++        }).await.expect("all transfer slots filled");
++        supervisor.shutdown(Duration::from_secs(5)).await;
++        let attempts: Vec<(i64, i64)> = db.db().rows(
++            "SELECT COUNT(*), COUNT(DISTINCT task_id) FROM download_attempts", [],
++        );
++        assert_eq!(attempts, vec![(5, 5)]);
++        assert_eq!(journal.read_attempts(shared).await.unwrap().len(), 1);
++        println!("listener-benchmark held_ms=2400 tap_to_claim_ms={:.1} tap_to_handle_ms={:.1} distinct_handles=5 listener_handles=1",
++            (claims[0].0 - tap_unix) * 1000.0, (attempt.created_at - tap_unix) * 1000.0);
++        return;
++    }
+     if let Some(pass) = busy_pass {
+         if blocked == cap {
+             // Each old lookup owns a future transfer slot, even before the client returns a handle.

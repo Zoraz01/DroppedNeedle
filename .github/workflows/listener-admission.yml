@@ -1,0 +1,66 @@
+name: Matched listener pickup timing
+on:
+  push:
+    branches: [chore/listener-admission-timing]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      BASE: 9a090ec7553b1393001d98c1d67c1769d41029e1
+      CANDIDATE: fd8bbe361ee6a043cda81a60b074507a449b85f8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+          shared-key: listener-admission-measurements
+      - name: Build both schedulers with the same test harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply .github/listener-benchmark.patch
+          mapfile -t changed < <(git diff --name-only "$BASE" "$CANDIDATE" -- server/acquire/src)
+          test "${#changed[@]}" -eq 3
+          mkdir -p "$RUNNER_TEMP/receipts"
+          for version in baseline candidate; do
+            source=$BASE
+            if [[ $version == candidate ]]; then source=$CANDIDATE; fi
+            git restore --source="$source" -- "${changed[@]}"
+            (cd server && cargo test --locked --test acquire --no-run --message-format=json-render-diagnostics) > "$RUNNER_TEMP/build.json"
+            binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "acquire" and .executable != null) | .executable' "$RUNNER_TEMP/build.json" | tail -1)
+            cp "$binary" "$RUNNER_TEMP/$version-acquire"
+          done
+      - name: Prove the original failure and check reservations
+        working-directory: server
+        run: |
+          set -euo pipefail
+          test_name=acquire_scheduling::promotion_with_three_occupied_lookups
+          if "$RUNNER_TEMP/baseline-acquire" --exact "$test_name" --nocapture > "$RUNNER_TEMP/receipts/baseline.txt" 2>&1; then exit 1; fi
+          grep -F 'listener gets a handle while ordinary lookups are still blocked' "$RUNNER_TEMP/receipts/baseline.txt"
+          "$RUNNER_TEMP/candidate-acquire" --exact "$test_name" --nocapture | tee "$RUNNER_TEMP/receipts/candidate.txt"
+      - name: Compare three matched pairs
+        working-directory: server
+        run: |
+          set -euo pipefail
+          for version in baseline candidate candidate baseline baseline candidate; do
+            printf '%s\n' "$version" | tee -a "$RUNNER_TEMP/receipts/timing.txt"
+            "$RUNNER_TEMP/$version-acquire" --exact acquire_requests::measure_listener_claim_with_three_busy_searches --ignored --nocapture | tee -a "$RUNNER_TEMP/receipts/timing.txt"
+          done
+          test "$(grep -c 'listener-benchmark held_ms=' "$RUNNER_TEMP/receipts/timing.txt")" -eq 6
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matched-listener-pickup
+          path: ${{ runner.temp }}/receipts/
+          if-no-files-found: ignore
+          retention-days: 30
