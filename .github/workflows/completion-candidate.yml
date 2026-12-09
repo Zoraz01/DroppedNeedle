@@ -47,6 +47,19 @@ jobs:
             sleep 2
           done
           [[ "$state" = healthy ]]
+          api=(docker exec -i "$container" curl --silent --show-error)
+          url=http://127.0.0.1:8688/api/v3
+          session=$(jq -nc --arg pw "$(openssl rand -hex 32)" '{username:"completion-smoke",password:$pw,transport:"bearer"}' |
+            "${api[@]}" --fail -H 'Content-Type: application/json' --data-binary @- "$url/auth/setup" | jq -er .token)
+          callback="$url/downloads/client-complete"
+          [[ "$("${api[@]}" -X POST -o /dev/null -w '%{http_code}' "$callback")" = 401 ]]
+          for scope in read_only full_access; do
+            key=$(jq -nc --arg scope "$scope" '{name:$scope,scope:$scope}' |
+              "${api[@]}" --fail -H "Authorization: Bearer $session" -H 'Content-Type: application/json' --data-binary @- "$url/admin/api-keys" | jq -er .token)
+            code=$("${api[@]}" -X POST -H "X-Api-Key: $key" -o /dev/null -w '%{http_code}' "$callback")
+            if [[ "$scope" = read_only ]]; then [[ "$code" = 403 ]]; else [[ "$code" = 202 ]]; fi
+            echo "Completion notification using $scope returned HTTP $code"
+          done
           docker stop -t 15 "$container" >/dev/null
           [[ "$(docker inspect "$container" -f '{{.State.ExitCode}}')" = 0 ]]
           mkdir -p artifact
