@@ -13,7 +13,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       BASE: 9a090ec7553b1393001d98c1d67c1769d41029e1
-      CANDIDATE: 488bbecafcb366fd4ebde97d2a515cede26ad119
+      CANDIDATE: 8807621bc0f0b40d2ca5e54aa1c57648995fbcc1
     steps:
       - uses: actions/checkout@v4
         with:
