@@ -142,7 +142,7 @@ impl DownloadWorker {
                 break;
             }
             tokio::select! {
-                _ = wakes.wait_for(|value| *value != revision) => {}
+                _ = wakes.changed() => {}
                 Some((started, album)) = pending.next() => {
                     if album {
                         album_running = false;
